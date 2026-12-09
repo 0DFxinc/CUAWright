@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Awaitable, Callable
 
@@ -28,33 +28,47 @@ class BrowserState:
     consecutive_failures: int = 0
 
 
+@dataclass(frozen=True)
+class NativeActionOperations:
+    """Completed required operations distinguish a selected effect from its auxiliaries."""
+
+    required: frozenset[str]
+    auxiliary: frozenset[str] = frozenset()
+
+
 @dataclass
 class _Effect:
     executor: object = None
-    allowed: frozenset[str] | None = None
+    operations: NativeActionOperations | None = None
+    owner: asyncio.Task | None = None
     started: bool = False
-    performed: bool = False
+    performed: set[str] = field(default_factory=set)
     evidence: dict | None = None
 
 
 _effect: ContextVar[_Effect | None] = ContextVar("cuawright_effect", default=None)
 
 
-def _begin_native(executor, operation: str, evidence: dict | None = None) -> None:
+def _begin_native(executor, operation: str) -> None:
     current = _effect.get()
     if current is None:
         return
-    if current.allowed is not None and (executor is not current.executor or operation not in current.allowed):
+    if current.owner is not asyncio.current_task():
+        raise PermissionError("native operation left its SDK task")
+    policy = current.operations
+    if policy is not None and (
+        executor is not current.executor or operation not in policy.required | policy.auxiliary
+    ):
         raise PermissionError("native operation does not match the SDK choice")
     current.started = True
-    if evidence is not None:
-        current.evidence = evidence
 
 
-def _complete_native() -> None:
+def _complete_native(operation: str, evidence: dict | None = None) -> None:
     current = _effect.get()
     if current is not None:
-        current.performed = True
+        current.performed.add(operation)
+        if evidence is not None:
+            current.evidence = evidence
 
 
 class EffectUncertain(RuntimeError):
@@ -121,7 +135,7 @@ class TypedBrowserAgent:
     """Select and execute a narrow browser grammar using an injected model and authorized native effects."""
 
     def __init__(self, schema, *, max_actions: int, single: bool = False, end: str = "done",
-                 native=None, operations: dict[str, frozenset[str]] | None = None):
+                 native=None, operations: dict[str, NativeActionOperations] | None = None):
         if max_actions < 1:
             raise ValueError("invalid browser action batch bound")
         self.schema = schema
@@ -129,7 +143,7 @@ class TypedBrowserAgent:
         self.single = single
         self.end = end
         self.native = native
-        self.operations = operations
+        self.operations = dict(operations) if operations is not None else None
         if (native is None) != (operations is None):
             raise ValueError("native agent requires a fixed operation policy")
         self.performed: set[str] = set()
@@ -168,12 +182,12 @@ class TypedBrowserAgent:
         """Own the dispatch interval and distinguish observed and uncertain results."""
         label = describe(action) if stream is not None else None
         step = stream.start(label) if stream is not None else 0
-        allowed = self.operations.get(action.action, frozenset()) if self.operations is not None else None
-        effect = _Effect(self.native, allowed)
+        policy = self.operations.get(action.action, NativeActionOperations(frozenset())) if self.operations is not None else None
+        effect = _Effect(self.native, policy, asyncio.current_task())
         active = _effect.set(effect)
         try:
             result = await apply(action)
-            if allowed and not effect.performed:
+            if policy is not None and not policy.required.issubset(effect.performed):
                 raise ValueError("selected native operation did not complete")
             if effect.performed:
                 self.performed.add(action.action)

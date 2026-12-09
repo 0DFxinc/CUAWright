@@ -179,7 +179,7 @@ class NativeBrowser:
                 raise ValueError("invalid browser navigation")
             _begin_native(self, operation.value)
             response = await page.goto(value, wait_until=wait_until, **options)
-            _complete_native()
+            _complete_native(operation.value)
             return response
         if operation is Operation.SEND_KEYS and (not isinstance(value, str) or not _KEYS.fullmatch(value)):
             raise ValueError("invalid browser keyboard gesture")
@@ -188,13 +188,15 @@ class NativeBrowser:
         evidence = None
         if prove_effect is not None:
             evidence = await prove_effect(target)
-            if page.context is not self._context() or (current is not None and not current()):
-                raise PermissionError("browser operation left its original document")
+            await self._check(page, frame, current=current)
+        identity = Operation.UPLOAD.value if operation is Operation.CHOOSER_FILES else operation.value
+        _begin_native(self, identity)
         if before_effect is not None:
             before_effect()
-        _begin_native(self, operation.value, evidence)
         result = await self._execute(page, operation, target, value, options, click_options, wait_until)
-        _complete_native()
+        if evidence is not None and await prove_effect(target, settled=True) != evidence:
+            evidence = None
+        _complete_native(identity, evidence)
         return result
 
     @staticmethod
@@ -243,7 +245,7 @@ class NativeBrowser:
             _begin_native(self, Operation.FILL.value)
         accepted = await element.evaluate(_FORM_FIELD, permit) is True
         if accepted and value is not None:
-            _complete_native()
+            _complete_native(Operation.FILL.value)
         return accepted
 
     async def observe(self, page, *, control=None) -> DocumentObservation | None:

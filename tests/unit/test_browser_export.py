@@ -452,40 +452,35 @@ def test_native_accessible_name_precedes_raw_aria_label():
     assert targets._native_name("""- 'button "State: approved"':""") == "State: approved"
 
 
-@pytest.mark.parametrize("scope", ["named", "top-body"])
+@pytest.mark.parametrize("scope,key", [("named", "Enter"), ("top-body", "Tab"), ("top-body", "ArrowDown")])
 @pytest.mark.parametrize("focused", [False, True])
-def test_key_dispatch_uses_exact_current_focus(monkeypatch, scope, focused):
+def test_key_dispatch_uses_exact_current_focus(monkeypatch, scope, key, focused):
     pressed = []
 
     class KeyTarget:
         async def evaluate(self, expression):
-            assert "activeElement === node" in expression
+            assert "activeElement === node" in expression and "ownerDocument.body === node" in expression
             return focused
 
         async def press(self, key, **_):
             pressed.append(("held", key))
-
-    class Keyboard:
-        async def press(self, key):
-            pressed.append(("body", key))
 
     async def held_control(_page, _target, _allows):
         return KeyTarget(), object()
 
     monkeypatch.setattr(browser_replay, "control_for", held_control)
     script = browser_export.CuawrightScript()
-    key = "Enter" if scope == "named" else "ArrowDown"
     recorded = target(id="search") if scope == "named" else target("body")
     script.record("send_keys", {"keys": key}, recorded)
     data = program(script.render(allowed_domains=[HOME])[0])
-    page = SimpleNamespace(url=HOME, keyboard=Keyboard())
+    page = SimpleNamespace(url=HOME)
     result = browser_replay._apply(None, page, data["actions"][0], lambda _: True, {}, {})
     if focused:
         assert asyncio.run(result) is page
     else:
         with pytest.raises(PermissionError, match="keyboard focus"):
             asyncio.run(result)
-    assert pressed == ([] if not focused else [("held" if scope == "named" else "body", key)])
+    assert pressed == ([] if not focused else [("held", key)])
 
 
 def test_unbound_keys_or_chooser_never_export_runnable_prefix():

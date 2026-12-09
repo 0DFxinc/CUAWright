@@ -152,13 +152,11 @@ async def _apply(context, page, step, allows, inputs, uploads):
         elif name == "send_keys":
             if not await control.evaluate(
                 """(node) => node.isConnected && node.ownerDocument.hasFocus() &&
-                    node.ownerDocument.activeElement === node""",
+                    node.ownerDocument.activeElement === node &&
+                    (node.localName !== 'body' || node.ownerDocument.body === node)""",
             ):
                 raise PermissionError("Recorded keyboard focus changed")
-            if target["node_name"] == "body":
-                await page.keyboard.press(args["keys"])
-            else:
-                await control.press(args["keys"], timeout=_TIMEOUT)
+            await control.press(args["keys"], timeout=_TIMEOUT)
     elif name == "go_back":
         await page.go_back(wait_until="domcontentloaded", timeout=_TIMEOUT)
     elif name == "scroll":

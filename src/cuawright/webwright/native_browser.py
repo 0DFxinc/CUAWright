@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import Error as BrowserError
 
-from .typed_browser import begin_effect
+from .typed_browser import _begin_native, _complete_native
 
 
 class Operation(Enum):
@@ -177,8 +177,10 @@ class NativeBrowser:
             if (parts.scheme not in {"https", "http"} or not parts.hostname or parts.username or parts.password
                     or not self._allow_document(value)):
                 raise ValueError("invalid browser navigation")
-            begin_effect()
-            return await page.goto(value, wait_until=wait_until, **options)
+            _begin_native(self, operation.value)
+            response = await page.goto(value, wait_until=wait_until, **options)
+            _complete_native()
+            return response
         if operation is Operation.SEND_KEYS and (not isinstance(value, str) or not _KEYS.fullmatch(value)):
             raise ValueError("invalid browser keyboard gesture")
         if operation is Operation.SCROLL and (type(value) is not int or abs(value) > 2400):
@@ -190,7 +192,13 @@ class NativeBrowser:
                 raise PermissionError("browser operation left its original document")
         if before_effect is not None:
             before_effect()
-        begin_effect(evidence)
+        _begin_native(self, operation.value, evidence)
+        result = await self._execute(page, operation, target, value, options, click_options, wait_until)
+        _complete_native()
+        return result
+
+    @staticmethod
+    async def _execute(page, operation, target, value, options, click_options, wait_until):
         match operation:
             case Operation.OPEN_TAB:
                 return await page.context.new_page()
@@ -232,8 +240,11 @@ class NativeBrowser:
         permit = {"name": field.name, "url": field.url, "label": field.label, "encoding": field.encoding}
         if value is not None:
             permit["value"] = value
-            begin_effect()
-        return await element.evaluate(_FORM_FIELD, permit) is True
+            _begin_native(self, Operation.FILL.value)
+        accepted = await element.evaluate(_FORM_FIELD, permit) is True
+        if accepted and value is not None:
+            _complete_native()
+        return accepted
 
     async def observe(self, page, *, control=None) -> DocumentObservation | None:
         """Read bounded visible facts in a native isolated world."""

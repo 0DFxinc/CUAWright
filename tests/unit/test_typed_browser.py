@@ -6,7 +6,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from cuawright.webwright.native_browser import NativeBrowser, Operation
-from cuawright.webwright.typed_browser import BrowserLoopMode, BrowserState, StepStream, TypedBrowserAgent
+from cuawright.webwright.typed_browser import BrowserLoopMode, BrowserState, BrowserStop, StepStream, TypedBrowserAgent
 
 
 class Choice(BaseModel):
@@ -22,10 +22,9 @@ def test_sdk_selects_native_effect_and_does_not_repeat_an_uncertain_click(result
     element = SimpleNamespace(owner_frame=AsyncMock(return_value=SimpleNamespace(page=page, url=page.url)), click=click)
     authorize = AsyncMock(side_effect=PermissionError("owner ended") if result == "denied" else None)
     browser = NativeBrowser(lambda: context, authorize, lambda url: url == page.url)
-    actor = TypedBrowserAgent(Choice, max_actions=2)
+    actor = TypedBrowserAgent(Choice, max_actions=2, native=browser, operations={"click": frozenset({"click"})})
     observed = AsyncMock(return_value=True)
     model = AsyncMock(side_effect=['{"actions":[{"action":"click"}]}', '{"actions":[{"action":"done"}]}'])
-    settle = AsyncMock(return_value="verified independently")
     events = []
     stream = StepStream(events.append)
 
@@ -39,7 +38,7 @@ def test_sdk_selects_native_effect_and_does_not_repeat_an_uncertain_click(result
     async def drive():
         return await actor.drive(
             mode=BrowserLoopMode.RUN, limit=2, settings=SimpleNamespace(max_failures=2, retry_delay=0),
-            state=BrowserState(), observe=observed, ask=model, apply=apply, settle=settle,
+            state=BrowserState(), observe=observed, ask=model, apply=apply,
             stream=stream, describe=lambda _: "CLICK", observe_step=observe_effect,
         )
 
@@ -50,11 +49,10 @@ def test_sdk_selects_native_effect_and_does_not_repeat_an_uncertain_click(result
     elif result == "uncertain":
         assert asyncio.run(drive()) is None
         click.assert_awaited_once()
-        settle.assert_not_awaited()
     else:
-        assert asyncio.run(drive()) == "verified independently"
+        stop = asyncio.run(drive())
+        assert isinstance(stop, BrowserStop) and stop.request.action == "done" and stop.performed == {"click"}
         click.assert_awaited_once()
-        settle.assert_awaited_once()
     assert authorize.await_count == 1
     assert model.await_count == (2 if result == "observed" else 1)
     assert [(e.step, e.sequence, e.kind) for e in events] == [
@@ -69,3 +67,36 @@ def test_sdk_stream_stops_at_complete_pairs():
     stream.finish(step, "NAVIGATE", "observed")
     assert stream.start("OBSERVE") == 0
     assert not stream.complete and [event.sequence for event in events] == [1, 2]
+
+
+def test_a_first_turn_done_is_only_a_stop_request():
+    actor = TypedBrowserAgent(Choice, max_actions=1)
+    apply = AsyncMock()
+    stop = asyncio.run(actor.drive(
+        mode=BrowserLoopMode.RUN, limit=1, settings=None, state=BrowserState(),
+        observe=AsyncMock(return_value="independent visible state"),
+        ask=AsyncMock(return_value='{"actions":[{"action":"done"}]}'), apply=apply,
+    ))
+    assert isinstance(stop, BrowserStop) and stop.request.action == "done"
+    assert stop.performed == frozenset() and stop.observation == "independent visible state"
+    apply.assert_not_awaited()
+
+
+@pytest.mark.parametrize("delegated", ["no_operation", "different_operation"])
+def test_sdk_requires_the_selected_operation_on_its_bound_browser(delegated):
+    context = object()
+    page = SimpleNamespace(context=context, url="https://qa.example.test/")
+    wheel = AsyncMock()
+    page.mouse = SimpleNamespace(wheel=wheel)
+    browser = NativeBrowser(lambda: context, AsyncMock(), lambda url: url == page.url)
+    actor = TypedBrowserAgent(Choice, max_actions=1, native=browser, operations={"click": frozenset({"click"})})
+
+    async def apply(_choice):
+        if delegated == "different_operation":
+            return await browser.execute(page, Operation.SCROLL, value=100)
+        return "no native operation was executed"
+
+    with pytest.raises(ValueError if delegated == "no_operation" else PermissionError):
+        asyncio.run(actor.dispatch(Choice(action="click"), apply))
+    assert not actor.performed
+    wheel.assert_not_awaited()

@@ -30,19 +30,31 @@ class BrowserState:
 
 @dataclass
 class _Effect:
+    executor: object = None
+    allowed: frozenset[str] | None = None
     started: bool = False
+    performed: bool = False
     evidence: dict | None = None
 
 
 _effect: ContextVar[_Effect | None] = ContextVar("cuawright_effect", default=None)
 
 
-def begin_effect(evidence: dict | None = None) -> None:
-    """Called by a checked native effect immediately before browser dispatch."""
-    if (current := _effect.get()) is not None:
-        current.started = True
-        if evidence is not None:
-            current.evidence = evidence
+def _begin_native(executor, operation: str, evidence: dict | None = None) -> None:
+    current = _effect.get()
+    if current is None:
+        return
+    if current.allowed is not None and (executor is not current.executor or operation not in current.allowed):
+        raise PermissionError("native operation does not match the SDK choice")
+    current.started = True
+    if evidence is not None:
+        current.evidence = evidence
+
+
+def _complete_native() -> None:
+    current = _effect.get()
+    if current is not None:
+        current.performed = True
 
 
 class EffectUncertain(RuntimeError):
@@ -96,16 +108,31 @@ class StepStream:
         self.publish(event)
 
 
+@dataclass(frozen=True)
+class BrowserStop:
+    """An SDK stop request with execution evidence. It is not a business verdict."""
+
+    request: object
+    observation: object
+    performed: frozenset[str]
+
+
 class TypedBrowserAgent:
     """Select and execute a narrow browser grammar using an injected model and authorized native effects."""
 
-    def __init__(self, schema, *, max_actions: int, single: bool = False, end: str = "done"):
+    def __init__(self, schema, *, max_actions: int, single: bool = False, end: str = "done",
+                 native=None, operations: dict[str, frozenset[str]] | None = None):
         if max_actions < 1:
             raise ValueError("invalid browser action batch bound")
         self.schema = schema
         self.max_actions = max_actions
         self.single = single
         self.end = end
+        self.native = native
+        self.operations = operations
+        if (native is None) != (operations is None):
+            raise ValueError("native agent requires a fixed operation policy")
+        self.performed: set[str] = set()
         self.messages: list[dict] = []
         self.n_calls = 0
 
@@ -141,10 +168,15 @@ class TypedBrowserAgent:
         """Own the dispatch interval and distinguish observed and uncertain results."""
         label = describe(action) if stream is not None else None
         step = stream.start(label) if stream is not None else 0
-        effect = _Effect()
+        allowed = self.operations.get(action.action, frozenset()) if self.operations is not None else None
+        effect = _Effect(self.native, allowed)
         active = _effect.set(effect)
         try:
             result = await apply(action)
+            if allowed and not effect.performed:
+                raise ValueError("selected native operation did not complete")
+            if effect.performed:
+                self.performed.add(action.action)
             evidence = (await observe_step(action, result, step, effect.evidence)
                         if step and observe_step is not None else None)
             if stream is not None:
@@ -165,13 +197,14 @@ class TypedBrowserAgent:
             _effect.reset(active)
 
     async def drive(
-        self, *, mode: BrowserLoopMode, limit: int, settings, state, observe, ask, apply, settle,
+        self, *, mode: BrowserLoopMode, limit: int, settings, state, observe, ask, apply,
         record_action=None, transient_errors=(), browser_error=(), stream=None, describe=None, observe_step=None,
         deny_errors=(PermissionError,),
     ):
         craft = mode is BrowserLoopMode.CRAFT
         work = mode is BrowserLoopMode.WORK
         failures = 0
+        self.performed.clear()
         for turn in range(1, limit + 1):
             phase = "observation"
             try:
@@ -185,8 +218,7 @@ class TypedBrowserAgent:
                 phase = "decision"
                 actions, terminal = self.choose(reply)
                 if terminal is not None:
-                    phase = "settlement"
-                    return await settle(terminal, observed)
+                    return BrowserStop(terminal, observed, frozenset(self.performed))
                 for action in actions:
                     phase = "action"
                     result = await self.dispatch(

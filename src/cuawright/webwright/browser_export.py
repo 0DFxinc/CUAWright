@@ -25,6 +25,7 @@ from ._browser_destinations import (
     write_native_destination_extension,
 )
 from . import _browser_program as grammar
+from ._browser_targets import describe_control
 
 DEFAULT_INPUTS_ENV = "CUAWRIGHT_SCRIPT_INPUTS"
 DEFAULT_FILES_ENV = "CUAWRIGHT_SCRIPT_FILES"
@@ -173,7 +174,7 @@ class CuawrightScript:
         return _render(program, report, install_requirement), report
 
 __all__ = [
-    "CuawrightScript", "RecorderReport", "render_unavailable", "destination_authorizer",
+    "CuawrightScript", "RecorderReport", "render_unavailable", "destination_authorizer", "describe_control",
     "NATIVE_DESTINATION_BROWSER_ARG", "NATIVE_DESTINATION_LAUNCH_OPTIONS",
     "native_destination_rules", "write_native_destination_extension",
     "load_native_destination_extension", "install_native_destination_rules",

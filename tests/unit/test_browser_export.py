@@ -3,6 +3,7 @@ import asyncio
 import json
 import re
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
@@ -117,8 +118,10 @@ def test_incompatible_program_or_missing_material_never_touches_a_browser(tmp_pa
                   credential_reference="Current input")
     script.record("upload_file", {"path": "report.txt", "owned_file_id": "report"}, target(id="upload", type="file"))
     data = program(script.render(allowed_domains=[HOME], allowed_placeholder_names=["Current input"])[0])
+    context = object()
+    page = SimpleNamespace(context=context)
     with pytest.raises(ValueError, match="declared replay input"):
-        asyncio.run(browser_replay.replay(data, None, None, inputs={}, files={}))
+        asyncio.run(browser_replay.replay(data, page, context, inputs={}, files={}))
     tampered = deepcopy(data)
     tampered["actions"][0]["params"]["url"] = CHILD
     with pytest.raises(ValueError, match="approved destination"):
@@ -132,7 +135,7 @@ def test_incompatible_program_or_missing_material_never_touches_a_browser(tmp_pa
     link = other / "report.txt"
     link.symlink_to(regular)
     with pytest.raises(ValueError, match="Cannot read"):
-        asyncio.run(browser_replay.replay(data, None, None, inputs={"Current input": "fresh"}, files={"report": str(link)}))
+        asyncio.run(browser_replay.replay(data, page, context, inputs={"Current input": "fresh"}, files={"report": str(link)}))
 
 
 @pytest.mark.parametrize("opaque", [None, "root", "child"])
@@ -223,6 +226,10 @@ def test_replay_uses_one_shot_dialog_scope_and_releases_it(monkeypatch, failing)
         url = "about:blank"
         listener = None
 
+        @property
+        def context(self):
+            return self
+
         async def goto(self, url, **_):
             events.append("navigate")
             self.url = url
@@ -286,12 +293,11 @@ def test_maximum_normal_batch_records_complete_program():
     assert len(program(output)["actions"]) == report.action_count
 
 
-def test_control_changed_after_effective_origin_read_denies(monkeypatch):
+@pytest.mark.parametrize("change", ["replaced", "duplicate", "relabeled"])
+def test_control_rechecks_original_identity_and_uniqueness_after_frame_read(monkeypatch, change):
     from cuawright.webwright import _browser_targets as targets
 
     class Element:
-        checked = 0
-
         async def is_enabled(self):
             return True
 
@@ -301,49 +307,86 @@ def test_control_changed_after_effective_origin_read_denies(monkeypatch):
         async def owner_frame(self):
             return frame
 
-        async def evaluate(self, _expression, _target):
-            self.checked += 1
-            return self.checked == 1
+        async def evaluate(self, _expression, other):
+            return self is other
 
-    element = Element()
+    first, second = Element(), Element()
 
-    class Frame:
-        def locator(self, selector):
-            assert selector == 'input[id="edit"]'
-            return self
+    class Candidates:
+        def __init__(self, elements):
+            self.elements = elements
 
         async def count(self):
-            return 1
+            return len(self.elements)
 
         def nth(self, index):
-            assert index == 0
-            return self
+            async def handle(**_):
+                return self.elements[index]
 
-        async def element_handle(self, **_):
-            return element
+            return SimpleNamespace(element_handle=handle)
+
+    class Frame:
+        elements = [first]
+
+        def locator(self, selector):
+            assert selector == 'input[id="edit"]'
+            return Candidates(self.elements)
 
     frame = Frame()
+    reads = []
+
+    async def describe(_):
+        name = "Continue" if change == "relabeled" and len(reads) == 2 else "Edit"
+        return {"node_name": "input", "attributes": {"id": "edit"}, "ax_name": name}
 
     async def current(_page, _binding, _allows):
+        reads.append(frame)
+        if len(reads) == 2 and change != "relabeled":
+            frame.elements = [first, second] if change == "duplicate" else [second]
         return frame
 
     monkeypatch.setattr(targets, "recorded_frame", current)
-    with pytest.raises(ValueError, match="left its document"):
-        asyncio.run(targets.control_for(None, target(id="edit"), None))
-    assert element.checked == 2
+    monkeypatch.setattr(targets, "describe_control", describe)
+    error = "left its document" if change == "replaced" else "missing or ambiguous"
+    with pytest.raises(ValueError, match=error):
+        asyncio.run(targets.control_for(None, target(id="edit") | {"ax_name": "Edit"}, None))
+    assert len(reads) == 2
 
 
-@pytest.mark.parametrize("confirmed", [True, False])
-def test_native_select_rechecks_the_current_label(monkeypatch, confirmed):
+@pytest.mark.parametrize("mode", ["confirmed", "same-value", "reverted", "ambiguous"])
+def test_native_select_binds_one_held_option_and_rechecks_value(monkeypatch, mode):
     operations = []
 
-    class Select:
-        async def select_option(self, *, label, timeout):
-            operations.append(label)
+    class Option:
+        async def evaluate(self, _expression):
+            return "in_stock"
 
-        async def evaluate(self, expression, label):
-            assert "selectedOptions" in expression and label == "In stock"
-            return confirmed
+    option = Option()
+
+    class Handle:
+        def as_element(self):
+            return None if mode == "ambiguous" else option
+
+        async def dispose(self):
+            operations.append("closed")
+
+    class Select:
+        async def evaluate_handle(self, expression, label):
+            assert "matches.length === 1" in expression and label == "In stock"
+            if mode == "same-value":
+                # Uniqueness belongs to the visible label. The native call takes a held option, not a raw value.
+                assert "item.value" not in expression
+            return Handle()
+
+        async def select_option(self, *, element, timeout):
+            assert element is option
+            operations.append("selected")
+            return ["in_stock"]
+
+        async def evaluate(self, expression, expected):
+            assert "selectedOptions[0] === option" in expression
+            assert expected == {"option": option, "label": "In stock", "value": "in_stock"}
+            return mode in {"confirmed", "same-value"}
 
     async def held_control(_page, _target, _allows):
         return Select(), None
@@ -352,14 +395,15 @@ def test_native_select_rechecks_the_current_label(monkeypatch, confirmed):
     script = browser_export.CuawrightScript()
     script.record("select_dropdown", {"text": "In stock"}, target("select", id="availability"))
     data = program(script.render(allowed_domains=[HOME])[0])
-    page = type("Page", (), {"url": HOME})()
+    page = SimpleNamespace(url=HOME)
     action = browser_replay._apply(None, page, data["actions"][0], lambda _: True, {}, {})
-    if confirmed:
+    if mode in {"confirmed", "same-value"}:
         assert asyncio.run(action) is page
     else:
-        with pytest.raises(ValueError, match="selection did not remain"):
+        reason = "missing or ambiguous" if mode == "ambiguous" else "selection did not remain"
+        with pytest.raises(ValueError, match=reason):
             asyncio.run(action)
-    assert operations == ["In stock"]
+    assert operations == (["closed"] if mode == "ambiguous" else ["selected", "closed"])
 
 
 def test_unconfigured_destination_deduplicates_completed_navigation():
@@ -367,3 +411,157 @@ def test_unconfigured_destination_deduplicates_completed_navigation():
     for _ in range(110):
         script.record("navigate", {"url": HOME + "/docs"})
     assert script.render(allowed_domains=[])[1].allowed_domains == (HOME + ":443",)
+
+
+def test_wrong_browser_context_denies_before_policy_or_navigation():
+    source = browser_export.CuawrightScript()
+    source.record("navigate", {"url": HOME})
+    record = program(source.render(allowed_domains=[HOME])[0])
+    with pytest.raises(ValueError, match="checked context"):
+        asyncio.run(browser_replay.replay(record, SimpleNamespace(context=object()), object(),
+                                        inputs={}, files={}))
+
+
+def test_native_accessible_name_precedes_raw_aria_label():
+    from cuawright.webwright import _browser_targets as targets
+
+    class Element:
+        async def evaluate(self, expression, value):
+            if isinstance(value, list):
+                return {"node_name": "button", "attributes": {"aria-label": "Fallback", "aria-labelledby": "label"},
+                        "fallback": "Fallback", "pointer": ":root > :nth-child(2)"}
+            return self is value
+
+        async def owner_frame(self):
+            return self
+
+        def locator(self, pointer):
+            assert pointer == ":root > :nth-child(2)"
+            return self
+
+        async def element_handle(self, **_):
+            return self
+
+        async def aria_snapshot(self, **_):
+            return '- button "Current accessible name":\n  - text: Current accessible name'
+
+    assert asyncio.run(browser_export.describe_control(Element())) == {
+        "node_name": "button", "attributes": {"aria-label": "Fallback", "aria-labelledby": "label"},
+        "ax_name": "Current accessible name",
+    }
+    assert targets._native_name("""- 'button "State: approved"':""") == "State: approved"
+
+
+@pytest.mark.parametrize("scope", ["named", "top-body"])
+@pytest.mark.parametrize("focused", [False, True])
+def test_key_dispatch_uses_exact_current_focus(monkeypatch, scope, focused):
+    pressed = []
+
+    class KeyTarget:
+        async def evaluate(self, expression):
+            assert "activeElement === node" in expression
+            return focused
+
+        async def press(self, key, **_):
+            pressed.append(("held", key))
+
+    class Keyboard:
+        async def press(self, key):
+            pressed.append(("body", key))
+
+    async def held_control(_page, _target, _allows):
+        return KeyTarget(), object()
+
+    monkeypatch.setattr(browser_replay, "control_for", held_control)
+    script = browser_export.CuawrightScript()
+    key = "Enter" if scope == "named" else "ArrowDown"
+    recorded = target(id="search") if scope == "named" else target("body")
+    script.record("send_keys", {"keys": key}, recorded)
+    data = program(script.render(allowed_domains=[HOME])[0])
+    page = SimpleNamespace(url=HOME, keyboard=Keyboard())
+    result = browser_replay._apply(None, page, data["actions"][0], lambda _: True, {}, {})
+    if focused:
+        assert asyncio.run(result) is page
+    else:
+        with pytest.raises(PermissionError, match="keyboard focus"):
+            asyncio.run(result)
+    assert pressed == ([] if not focused else [("held" if scope == "named" else "body", key)])
+
+
+def test_unbound_keys_or_chooser_never_export_runnable_prefix():
+    for name, params, control in (
+        ("send_keys", {"keys": "Enter"}, None),
+        ("send_keys", {"keys": "Enter"}, target("body")),
+        ("upload_file", {"path": "test.txt", "owned_file_id": "data"}, target("button", id="upload")),
+    ):
+        script = browser_export.CuawrightScript()
+        script.record("navigate", {"url": HOME})
+        script.record(name, params, control)
+        raw, report = script.render(allowed_domains=[HOME])
+        assert raw == browser_export.render_unavailable()
+        assert report.unsupported_actions == (name,)
+
+
+@pytest.mark.parametrize("mode", ["direct", "same-chooser", "other-chooser"])
+def test_file_bytes_reach_only_the_bound_native_file_input(monkeypatch, mode):
+    sent = []
+    frame = object()
+    upload = target("input", id="file", type="file")
+    trigger = target("button", id="choose")
+    payload = {"name": "test.txt", "mimeType": "text/plain", "buffer": b"inert"}
+
+    class Control:
+        async def click(self, **_):
+            pass
+
+        async def owner_frame(self):
+            return frame
+
+        async def evaluate(self, expression, other):
+            return self is other
+
+        async def set_input_files(self, data, **_):
+            sent.append(data)
+
+    bound, launcher = Control(), Control()
+
+    class Event:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        @property
+        def value(self):
+            async def ready():
+                element = bound if mode == "same-chooser" else Control()
+                return SimpleNamespace(element=element, set_files=element.set_input_files)
+
+            return ready()
+
+    class Page:
+        url = HOME
+
+        def expect_file_chooser(self, **_):
+            return Event()
+
+    async def held_control(_page, requested, _allows):
+        return (bound if requested == upload else launcher), frame
+
+    monkeypatch.setattr(browser_replay, "control_for", held_control)
+    script = browser_export.CuawrightScript()
+    params = {"path": "test.txt", "owned_file_id": "file"}
+    if mode == "direct":
+        script.record("upload_file", params, upload)
+    else:
+        script.record("upload_file", params | {"chooser_input": upload}, trigger)
+    data = program(script.render(allowed_domains=[HOME])[0])
+    page = Page()
+    action = browser_replay._apply(None, page, data["actions"][0], lambda _: True, {}, {"file": payload})
+    if mode == "other-chooser":
+        with pytest.raises(PermissionError, match="file chooser changed input"):
+            asyncio.run(action)
+    else:
+        assert asyncio.run(action) is page
+    assert sent == ([] if mode == "other-chooser" else [payload])

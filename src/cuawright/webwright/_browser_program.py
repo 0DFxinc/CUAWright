@@ -9,7 +9,8 @@ from ._browser_destinations import browser_origin
 
 MAX_ACTIONS = 10_002
 MAX_PROGRAM_BYTES = 96 * 1024 * 1024
-TARGETED = frozenset({"click", "double_click_element", "input", "select_dropdown", "upload_file"})
+TARGETED = frozenset({"click", "double_click_element", "input", "select_dropdown", "upload_file", "send_keys"})
+BODY_KEYS = frozenset({"Tab", "Escape", "ArrowDown", "ArrowLeft", "ArrowRight", "ArrowUp", "Home", "End", "PageDown", "PageUp"})
 OBSERVATIONS = frozenset({
     "done", "observe", "dropdown_options", "extract", "find_elements",
     "find_text", "retrieve_2fa_email", "search_page", "screenshot",
@@ -19,7 +20,7 @@ ALIASES = {
     "dbl_click_element_by_index": "double_click_element",
     "go_to_url": "navigate",
 }
-ATTRIBUTES = frozenset({"data-testid", "data-test", "data-cy", "id", "name", "aria-label", "placeholder", "role", "type"})
+ATTRIBUTES = frozenset({"data-testid", "data-test", "data-cy", "id", "name", "aria-label", "aria-labelledby", "placeholder", "role", "type"})
 FRAME_ATTRIBUTES = frozenset({"id", "name", "data-testid"})
 _ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,95}")
 _ACTION_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -82,7 +83,7 @@ def _frame(value) -> dict:
         })
     return {"kind": kind, "origin": origin, "hops": encoded}
 
-def _target(value) -> dict:
+def _target(value, *, body: bool = False) -> dict:
     if not isinstance(value, dict):
         raise ValueError("Recorded control identity is unavailable")
     tag = value.get("node_name")
@@ -93,9 +94,13 @@ def _target(value) -> dict:
     if not isinstance(tag, str) or not _TAG.fullmatch(tag) or not isinstance(raw, dict):
         raise ValueError("Recorded control identity is unavailable")
     attrs = {key: text(raw[key], empty=True) for key in sorted(ATTRIBUTES & raw.keys())}
-    if not attrs and not name:
+    frame = _frame(value.get("frame_binding"))
+    if not attrs and not name and not (body and tag == "body" and frame["kind"] == "top"):
         raise ValueError("Recorded control is not uniquely describable")
-    return {"node_name": tag, "ax_name": name, "attributes": attrs, "frame_binding": _frame(value.get("frame_binding"))}
+    return {"node_name": tag, "ax_name": name, "attributes": attrs, "frame_binding": frame}
+
+def file_input(target: dict) -> bool:
+    return target["node_name"] == "input" and target["attributes"].get("type", "").lower() == "file"
 
 def file_basename(value) -> str:
     value = text(value, limit=255)
@@ -123,7 +128,9 @@ def operation(name, params, target) -> dict:
     name = operation_name(name)
     if not isinstance(params, dict):
         raise ValueError("Invalid browser operation parameters")
-    expected_target = _target(target) if name in TARGETED else None
+    if name == "send_keys" and target is None:
+        raise UnsupportedOperation(name)
+    expected_target = _target(target, body=name == "send_keys") if name in TARGETED else None
     args = {}
     if name in {"navigate", "open_tab"}:
         url = text(params.get("url"), limit=4096)
@@ -147,6 +154,13 @@ def operation(name, params, target) -> dict:
         args = {"text": value, "clear": True}
     elif name == "upload_file":
         args = {"path": _recorded_file(params.get("path")), "owned_file_id": text(params.get("owned_file_id"), limit=512)}
+        if not file_input(expected_target):
+            if "chooser_input" not in params:
+                raise UnsupportedOperation(name)
+            chooser = _target(params["chooser_input"])
+            if not file_input(chooser) or chooser["frame_binding"] != expected_target["frame_binding"]:
+                raise UnsupportedOperation(name)
+            args["chooser_input"] = chooser
     elif name == "select_dropdown":
         if expected_target["node_name"] != "select":
             raise UnsupportedOperation(name)
@@ -158,6 +172,11 @@ def operation(name, params, target) -> dict:
     elif name == "send_keys":
         value = text(params.get("keys", params.get("text")), limit=128)
         if not _KEY.fullmatch(value):
+            raise UnsupportedOperation(name)
+        if expected_target["node_name"] == "body" and (
+            expected_target["attributes"] or expected_target["ax_name"]
+            or expected_target["frame_binding"]["kind"] != "top" or value not in BODY_KEYS
+        ):
             raise UnsupportedOperation(name)
         args["keys"] = value
     elif name == "set_dialog_policy":

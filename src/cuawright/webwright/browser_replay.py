@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import _browser_destinations as destinations, _browser_program as grammar
-from ._browser_targets import control_for, recorded_frame
+from ._browser_targets import control_for, same_control
 
 _TIMEOUT = 5000
 _MAX_FILE_BYTES = 25 * 1024 * 1024
@@ -93,6 +93,29 @@ def _material(steps, inputs, files):
         raise ValueError("Cannot read approved replay file") from None
     return secrets, uploads
 
+async def _select(control, label):
+    chosen = await control.evaluate_handle("""(node, label) => {
+        const matches = Array.from(node.options).filter(option => option.label === label);
+        return matches.length === 1 && !matches[0].matches(':disabled') ? matches[0] : null;
+    }""", label)
+    try:
+        option = chosen.as_element()
+        if option is None:
+            raise ValueError("Recorded dropdown option is missing or ambiguous")
+        value = await option.evaluate("(option) => option.value.length <= 4096 ? option.value : null")
+        if not isinstance(value, str):
+            raise ValueError("Recorded dropdown value is unavailable")
+        selected = await control.select_option(element=option, timeout=_TIMEOUT)
+        stays_selected = await control.evaluate("""(node, expected) => {
+            const {option, label, value} = expected;
+            return node.selectedOptions.length === 1 && node.selectedOptions[0] === option &&
+                option.label === label && option.value === value;
+        }""", {"option": option, "label": label, "value": value})
+        if selected != [value] or not stays_selected:
+            raise ValueError("Recorded selection did not remain in place")
+    finally:
+        await chosen.dispose()
+
 async def _apply(context, page, step, allows, inputs, uploads):
     name, args, target = step["name"], step["params"], step["target"]
     if name == "navigate":
@@ -113,29 +136,33 @@ async def _apply(context, page, step, allows, inputs, uploads):
                 raise PermissionError("Password replay requires a declared input")
             await control.fill(inputs[reference] if reference else args["text"], timeout=_TIMEOUT)
         elif name == "select_dropdown":
-            await control.select_option(label=args["text"], timeout=_TIMEOUT)
-            matches = await control.evaluate(
-                "(node, label) => node.selectedOptions.length === 1 && node.selectedOptions[0].label === label", args["text"],
-            )
-            if not matches:
-                raise ValueError("Recorded selection did not remain in place")
+            await _select(control, args["text"])
         elif name == "upload_file":
             payload = uploads[args["owned_file_id"]]
-            if target["node_name"] == "input" and await control.get_attribute("type") == "file":
+            if grammar.file_input(target):
                 await control.set_input_files(payload, timeout=_TIMEOUT)
             else:
                 async with page.expect_file_chooser(timeout=_TIMEOUT) as pending:
                     await control.click(timeout=_TIMEOUT)
                 chooser = await pending.value
-                if frame is not await recorded_frame(page, target["frame_binding"], allows) or await chooser.element.owner_frame() is not frame:
-                    raise PermissionError("Recorded file chooser changed documents")
+                selected, input_frame = await control_for(page, args["chooser_input"], allows)
+                if input_frame is not frame or await chooser.element.owner_frame() is not frame or not await same_control(selected, chooser.element):
+                    raise PermissionError("Recorded file chooser changed input")
                 await chooser.set_files(payload, timeout=_TIMEOUT)
+        elif name == "send_keys":
+            if not await control.evaluate(
+                """(node) => node.isConnected && node.ownerDocument.hasFocus() &&
+                    node.ownerDocument.activeElement === node""",
+            ):
+                raise PermissionError("Recorded keyboard focus changed")
+            if target["node_name"] == "body":
+                await page.keyboard.press(args["keys"])
+            else:
+                await control.press(args["keys"], timeout=_TIMEOUT)
     elif name == "go_back":
         await page.go_back(wait_until="domcontentloaded", timeout=_TIMEOUT)
     elif name == "scroll":
         await page.evaluate("(pixels) => scrollBy({left: 0, top: pixels, behavior: 'instant'})", args["amount"])
-    elif name == "send_keys":
-        await page.keyboard.press(args["keys"])
     elif name == "wait":
         await asyncio.sleep(args["seconds"])
     if not allows(page.url):
@@ -181,6 +208,8 @@ async def _execute(page, context, steps, allows, rules, values, uploads):
 async def replay(program: dict, page, context, *, inputs: Mapping, files: Mapping) -> None:
     """Replay typed records in an exact guarded context with fresh local inputs."""
     steps, allows, rules = _validated(program)
+    if context is None or getattr(page, "context", None) is not context:
+        raise ValueError("Replay page does not belong to its checked context")
     values, uploads = _material(steps, inputs, files)
     await _execute(page, context, steps, allows, rules, values, uploads)
 

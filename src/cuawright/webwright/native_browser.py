@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from enum import Enum
 from urllib.parse import urlsplit
 
+from playwright.async_api import Error as BrowserError
+
 from .typed_browser import begin_effect
 
 
@@ -84,7 +86,6 @@ _FORM_FIELD = r"""
 @dataclass(frozen=True)
 class VisibleList:
     identity: str
-    label: str
     count: int
 
 
@@ -107,11 +108,10 @@ relatedId => {
     const lists = [];
     for (const list of all) {
         if (!ids.nodes.has(list)) ids.nodes.set(list, ++ids.next);
-        const label = (list.getAttribute('aria-label') || '').trim().slice(0, 120);
         const items = [...list.children].filter(item => (item.localName === 'li' ||
             item.getAttribute('role') === 'listitem') && visible(item));
         if (items.length > 10000) return null;
-        lists.push({id: String(ids.nodes.get(list)), label, count: items.length});
+        lists.push({id: String(ids.nodes.get(list)), count: items.length});
     }
     const related = relatedId && document.querySelectorAll('#' + CSS.escape(relatedId));
     const associated = related && related.length === 1 && all.includes(related[0]) ?
@@ -133,7 +133,10 @@ class NativeBrowser:
         context = self._context()
         if context is None or page.context is not context:
             raise PermissionError("browser page is outside its admitted context")
-        await self._authorize()
+        try:
+            await self._authorize()
+        except (ValueError, OSError, BrowserError) as exc:
+            raise PermissionError("browser owner did not permit the operation") from exc
         if context is not self._context() or page.context is not context:
             raise PermissionError("browser context changed")
         if (not (blank and page.url == "about:blank") and not self._allow_document(page.url)) or (
@@ -155,7 +158,7 @@ class NativeBrowser:
 
     async def execute(
         self, page, operation: Operation, *, target=None, value=None, timeout=None,
-        wait_until: str = "domcontentloaded", no_wait_after: bool | None = None, current=None, before_effect=None, effect_evidence=None,
+        wait_until: str = "domcontentloaded", no_wait_after: bool | None = None, current=None, before_effect=None, prove_effect=None,
     ):
         """Dispatch only one fixed operation. Values come from the host's checked intent."""
         if not isinstance(operation, Operation):
@@ -180,9 +183,14 @@ class NativeBrowser:
             raise ValueError("invalid browser keyboard gesture")
         if operation is Operation.SCROLL and (type(value) is not int or abs(value) > 2400):
             raise ValueError("invalid browser scroll")
+        evidence = None
+        if prove_effect is not None:
+            evidence = await prove_effect(target)
+            if page.context is not self._context() or (current is not None and not current()):
+                raise PermissionError("browser operation left its original document")
         if before_effect is not None:
             before_effect()
-        begin_effect(effect_evidence)
+        begin_effect(evidence)
         match operation:
             case Operation.OPEN_TAB:
                 return await page.context.new_page()
@@ -247,23 +255,29 @@ class NativeBrowser:
             world = await cdp.send("Page.createIsolatedWorld", {
                 "frameId": opened["id"], "worldName": "cuawright-step-observation",
             })
-            sample = await cdp.send("Runtime.evaluate", {
+            probe = {
                 "contextId": world["executionContextId"], "returnByValue": True,
                 "expression": f"({_VISIBLE_STATE})({json.dumps(related_id)})",
-            })
-            if control is not None and (
-                await control.owner_frame() is not page.main_frame or await control.get_attribute("aria-controls") != related_id
-            ):
-                return None
+            }
+            sample = (await cdp.send("Runtime.evaluate", probe)).get("result", {}).get("value")
             await self._check(page)
+            if control is not None:
+                if await control.owner_frame() is not page.main_frame or await control.get_attribute("aria-controls") != related_id:
+                    return None
+                refreshed = (await cdp.send("Runtime.evaluate", probe)).get("result", {}).get("value")
+                if not isinstance(sample, dict) or not isinstance(refreshed, dict) or any(
+                    sample[key] != refreshed[key] for key in ("origin", "lists", "associated")
+                ):
+                    return None
+                sample = refreshed
             closed = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]
             if any(opened.get(key) != closed.get(key) for key in ("id", "loaderId", "url")) or page.url != original_url:
                 return None
         finally:
             await cdp.detach()
-        view = sample.get("result", {}).get("value")
+        view = sample
         if not isinstance(view, dict) or view.get("origin") in {None, "null"} or view["origin"] != opened.get("securityOrigin"):
             return None
-        visible_lists = tuple(VisibleList(item["id"], item["label"], item["count"]) for item in view["lists"])
+        visible_lists = tuple(VisibleList(item["id"], item["count"]) for item in view["lists"])
         digest = hashlib.sha256(json.dumps([view["text"], view["lists"]], ensure_ascii=False).encode()).hexdigest()
         return DocumentObservation(opened["loaderId"], digest, visible_lists, view["associated"])
